@@ -273,6 +273,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         self._seen_scans = set()      # just scan names
         self._seen_param_folders = {} # scan_name -> set(param_folder_paths)
         self._seen_recon_files = {}   # scan_name -> {param_folder_path -> set(recon_file_paths)}
+        self._param_mtime_cache = {}  # scan_name -> (monotonic time, {param_path: mtime})
 
 
     def _setup_tree(self):
@@ -827,9 +828,9 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         Also sets self.scan_goodness from the marker files, which are detected
         by name out of the same directory read - they cost nothing extra.
 
-        The current folder is the LAST BY NAME, not the newest by mtime. The
-        mtime version needed one stat() per subfolder, i.e. one extra NFS round
-        trip each, and this walk runs over a few thousand scans.
+        The folder returned here is the LAST BY NAME (no stat() needed).
+        _populate_scan_row overrides it with _pick_current_param, which uses
+        mtime and prefers folders that hold a recon .h5.
         """
         it = fs_budget.scandir(dir_in)
         names = {e.name for e in it}
@@ -2490,7 +2491,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
 
         elif column == 1:  # column 1 stores param folder
             # Add all param folders for this scan to the menu
-            for param_path in sorted(self._seen_param_folders[scan_name]):
+            for param_path in self._param_folders_by_mtime(scan_name):
                 action = menu.addAction(param_path.name)
                 # Use a lambda to capture param_path
                 action.triggered.connect(lambda checked, p=param_path, i=item: self._switch_param_folder(i, scan_name, p))
@@ -2586,7 +2587,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             return
         
         # Get sorted list of param folders for this scan
-        param_list = sorted(self._seen_param_folders[scan_name])
+        param_list = self._param_folders_by_mtime(scan_name)
         
         if not param_list:
             return
@@ -3222,6 +3223,59 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         print(f"Loaded tree cache from {csv_path}")
 
 
+    _PARAM_MTIME_TTL_S = 30.0
+
+    def _param_mtimes(self, scan_name: str, folders):
+        """
+        {param_path: mtime} for the given param folders of one scan.
+
+        One stat() per folder, cached for _PARAM_MTIME_TTL_S so holding , or .
+        does not re-stat. Unreadable folders get mtime 0 (sort as oldest).
+        """
+        folders = set(folders)
+        now = time.monotonic()
+        cached = self._param_mtime_cache.get(scan_name)
+        if cached and now - cached[0] < self._PARAM_MTIME_TTL_S and set(cached[1]) == folders:
+            return cached[1]
+        mtimes = {}
+        for p in folders:
+            try:
+                mtimes[p] = fs_budget.stat(p).st_mtime
+            except OSError:
+                mtimes[p] = 0.0
+        self._param_mtime_cache[scan_name] = (now, mtimes)
+        return mtimes
+
+    def _param_folders_by_mtime(self, scan_name: str, folders=None):
+        """
+        This scan's param folders, newest edit first.
+
+        Ties fall back to name order (also newest-name first). A single folder
+        needs no stat() at all.
+        """
+        if folders is None:
+            folders = self._seen_param_folders.get(scan_name, set())
+        folders = list(folders)
+        if len(folders) <= 1:
+            return folders
+        mtimes = self._param_mtimes(scan_name, folders)
+        return sorted(folders, key=lambda p: (mtimes.get(p, 0.0), p.name), reverse=True)
+
+    def _pick_current_param(self, scan_name: str, folders=None):
+        """
+        Newest param folder that holds a recon .h5; if none has one, the
+        newest folder overall. None if there are no folders.
+        """
+        ordered = self._param_folders_by_mtime(scan_name, folders)
+        if not ordered:
+            return None
+        recons = self._seen_recon_files.get(scan_name, {})
+        for p in ordered:
+            if recons.get(p.name):
+                return p
+        return ordered[0]
+
+
     def _add_param_folder(self, scan_name: str, param_path: Path):
         """Register a param folder under a scan."""
         self._seen_param_folders[scan_name].add(param_path)
@@ -3781,9 +3835,10 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         self._seen_param_folders[scan_name].discard(param_path)
         self._seen_recon_files[scan_name].pop(param_path.name, None)
         # Update the tree row
-        remaining = sorted(self._seen_param_folders[scan_name])
-        if remaining:
-            self._switch_param_folder(item, scan_name, remaining[-1])
+        self._param_mtime_cache.pop(scan_name, None)
+        new_current = self._pick_current_param(scan_name)
+        if new_current is not None:
+            self._switch_param_folder(item, scan_name, new_current)
         else:
             item.setText(1, "—")
             item.setData(1, Qt.UserRole, None)
@@ -3848,20 +3903,22 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         self.apply_scan_goodness_style(row_item, self.scan_goodness)
 
         if recent_param is not None:
-            # Store all param folders
+            # Store all param folders and their recon files. Every folder is
+            # read once here, so we know which ones hold an .h5 for free.
+            all_param = [p for p in all_param if p is not None]
             for param_path in all_param:
-                if param_path is not None:
-                    self._add_param_folder(scan_path.name, param_path)
+                self._add_param_folder(scan_path.name, param_path)
+                all_recon = self.get_latest_recon_file(param_path, get_all_instead=True)
+                for recon_file in all_recon or ():
+                    self._seen_recon_files[scan_path.name][param_path.name].add(recon_file)
 
-                    # Store all recon files except most recent
-                    if param_path is not recent_param:
-                        all_recon = self.get_latest_recon_file(param_path, get_all_instead=True)
-                        if all_recon is not None:
-                            for recon_file in all_recon:
-                                self._seen_recon_files[scan_path.name][param_path.name].add(recon_file)
+            # Current = newest-edited folder with a recon .h5, else newest.
+            # Costs one stat() per param folder when there is more than one.
+            recent_param = self._pick_current_param(scan_path.name, all_param)
 
-            # Display the recent param folder (column 1)
-            self._add_param_row(row_item, scan_path.name, recent_param)
+            # Display the current param folder (column 1)
+            self._add_param_row(row_item, scan_path.name, recent_param,
+                                h5_paths=list(self._seen_recon_files[scan_path.name][recent_param.name]))
         else:
             row_item.setText(1, "—")
             row_item.setText(2, "—")
@@ -3878,15 +3935,23 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             row_item.setData(3, Qt.ToolTipRole, "Sample name not found")
 
 
-    def _add_param_row(self, row_item: QtWidgets.QTreeWidgetItem, scan_name: str, param_path: Path):
+    def _add_param_row(self, row_item: QtWidgets.QTreeWidgetItem, scan_name: str, param_path: Path,
+                       h5_paths=None):
         """
         Populate column 1 for param folder and handle latest recon in column 2.
+
+        Pass h5_paths when the folder was already read, to skip a second read.
         """
         # Column 1: param folder
         self.add_to_tree(row_item, 1, param_path)
 
         # ---- Find all recon files in this param folder ----
-        latest_recon, all_recon = self.get_latest_recon_file(param_path)
+        if h5_paths is None:
+            latest_recon, all_recon = self.get_latest_recon_file(param_path)
+        elif h5_paths:
+            latest_recon, all_recon = pick_latest_recon(h5_paths), h5_paths
+        else:
+            latest_recon, all_recon = None, None
 
         # Column 2: latest recon
         if latest_recon is not None:
