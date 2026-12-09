@@ -263,6 +263,16 @@ class ImagePlotWidget(QtWidgets.QWidget):
         self.action_unwrap_phase.triggered.connect(self._on_unwrap_toggled)
         self._analyze_menu.addAction(self.action_unwrap_phase)
 
+        # Last entry of the ViewBox menu, so it sits directly above the
+        # "Export..." entry pyqtgraph's scene appends when the menu pops up.
+        # Unlike "Copy Image" (native pixels, no overlays) this is the view as
+        # shown on screen, i.e. what Export -> Copy would give.
+        self._own_add_separator()
+        self.action_copy_view = QtWidgets.QAction("Copy to Clipboard")
+        self.action_copy_view.setToolTip("Copy the view as shown, as a PNG")
+        self.action_copy_view.triggered.connect(self.copy_view_to_clipboard)
+        self._own_add_action(self.action_copy_view)
+
     def _note_anchor(self, action):
         if self._menu_anchor is None:
             self._menu_anchor = action
@@ -581,6 +591,23 @@ class ImagePlotWidget(QtWidgets.QWidget):
         view = self.pg_view.getView()
         image = pixmap.toImage().mirrored(view.xInverted(), not view.yInverted())
 
+        self._put_png_on_clipboard(image)
+
+    def copy_view_to_clipboard(self):
+        """
+        Put the view on the clipboard as a PNG, exactly as it is on screen:
+        current zoom, colormap and overlays, at screen resolution.
+        """
+        if self.pg_view.getImageItem().image is None:
+            return
+        from pyqtgraph.exporters import ImageExporter
+        image = ImageExporter(self.pg_view.scene).export(toBytes=True)
+        if image is None or image.isNull():
+            return
+        self._put_png_on_clipboard(image)
+
+    @staticmethod
+    def _put_png_on_clipboard(image):
         png = QtCore.QBuffer()
         png.open(QtCore.QIODevice.WriteOnly)
         image.save(png, "PNG")
@@ -588,6 +615,25 @@ class ImagePlotWidget(QtWidgets.QWidget):
         mime.setData("image/png", png.data())
         mime.setImageData(image)          # for apps that ask for a non-PNG format
         QtWidgets.QApplication.clipboard().setMimeData(mime)
+
+    def set_histogram_width(self, width, keep_axis_from=80):
+        """
+        Squeeze the histogram/LUT panel down to ``width`` pixels. The ROI/Menu
+        buttons that share its grid column are hidden, otherwise they hold the
+        column open; the gradient bar is kept. The value axis is kept while
+        ``width`` is at least ``keep_axis_from``, and dropped below that.
+        """
+        hist = self.pg_view.ui.histogram
+        item = hist.item
+        if width < keep_axis_from:
+            item.axis.hide()
+            item.axis.setMinimumWidth(0)
+            item.axis.setMaximumWidth(0)
+        item.vb.setMinimumWidth(0)
+        self.pg_view.ui.roiBtn.hide()
+        self.pg_view.ui.menuBtn.hide()
+        hist.setMinimumWidth(0)
+        hist.setFixedWidth(int(width))
 
     # ------------------------------------------------------------------
     # zoom

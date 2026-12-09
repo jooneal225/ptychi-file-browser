@@ -10,6 +10,7 @@ import hdf5plugin
 import tifffile
 from PIL import Image
 import time
+from collections import OrderedDict
 import pyqtgraph as pg
 
 import fs_budget
@@ -35,10 +36,20 @@ LOG_CSV_STEP_COL = "scan_step_size"
 SCAN_BAD_LIST_FILENAME = "scan_bad_list.csv"
 SCAN_BAD_SCAN_COL = "scan"
 SCAN_BAD_FLAG_COL = "is bad"
-RUNTABLE_BAD_HEADER = "bad"
+# Four-state mark from the runtable's good/bad column. Older lists only carry
+# 'is bad', which maps to 'bad' (yes) or 'unchecked' (no). New lists keep
+# writing 'is bad' too -- yes when the row is red -- so older copies of this
+# browser can still read them.
+SCAN_STATUS_COL = "status"
+SCAN_STATUSES = ("unchecked", "good", "reanalyze", "bad")   # click order
+SCAN_STATUS_TEXT = {"unchecked": "\u2610", "good": "\u2714 good",
+                    "reanalyze": "\u21bb reanalyze", "bad": "\u2718 bad"}
+RUNTABLE_BAD_HEADER = "good/bad"
 RUNTABLE_ZTRANS_COL = "BSZP_Ztrans"
-LOG_CSV_VIEW_COLS = ["scan", "completed", "sample_name", "date", "time", "ExpTime", "n_pos",
-                     "phi", "scan_type"]
+LOG_CSV_VIEW_COLS = ["scan", "completed", "sample_name", "date", "time", "optics_name",
+                     "ExpTime", "n_pos", "phi", "scan_type"]
+# Log csv column -> header shown in the runtable, where the two differ
+LOG_CSV_HEADER_NAMES = {"optics_name": "optic"}
 # Widths the user drags in the runtable viewer, kept in QSettings as a
 # {header text: width} json map so they survive a restart. sample_name is left
 # out on purpose: its contents change completely from one run to the next, so it
@@ -58,22 +69,25 @@ RUNTABLE_AUTOSIZE_COLS = (LOG_CSV_SAMPLE_COL,)
 # 'ends_with', minus anything matching 'skip_ends_with', and 'pick' is 'newest'
 # by modification time or 'first' alphabetically.
 #
-# 'file_per_dp' marks the raw detector folders, where a scan can be written
-# either as one stacked file or as one file per pattern. When such a folder
-# holds several files the count of files is the pattern count, and only the
-# first is read -- see _runtable_load_image.
+# '{datadir}' is the runtable's "data directory" box (ptycho, SAXS, WAXS or
+# whatever is typed). 'only_datadir' limits a source to one choice of it: the
+# preproc/ and results/ folders hold ptycho patterns, so they are skipped when
+# looking at SAXS or WAXS data.
+#
+# 'file_per_dp' marks the raw detector folders, where a scan is written as one
+# or more files of stacked patterns. The slice spinbox runs across all of
+# them, in name order -- see _runtable_load_image.
 RUNTABLE_IMAGE_DATASETS = ("/entry/data/data", "/entry/data/data00001")
 RUNTABLE_MASTER_SUFFIX = "master.h5"
+RUNTABLE_DATA_DIRS = ("ptycho", "SAXS", "WAXS")    # first is the default
 RUNTABLE_IMAGE_SOURCES = (
-    {"subdir": "preproc/{scan}", "contains": "_dp.", "pick": "newest", "datasets": ("/dp",)},
-    {"subdir": "results/{scan}", "contains": "_dp.", "pick": "newest", "datasets": ("/dp",)},
-    {"subdir": "ptycho/{scan}",  "ends_with": ".h5", "skip_ends_with": RUNTABLE_MASTER_SUFFIX,
+    {"subdir": "preproc/{scan}", "contains": "_dp.", "pick": "newest", "datasets": ("/dp",),
+     "only_datadir": "ptycho"},
+    {"subdir": "results/{scan}", "contains": "_dp.", "pick": "newest", "datasets": ("/dp",),
+     "only_datadir": "ptycho"},
+    {"subdir": "{datadir}/{scan}",  "ends_with": ".h5", "skip_ends_with": RUNTABLE_MASTER_SUFFIX,
      "pick": "first", "file_per_dp": True, "datasets": RUNTABLE_IMAGE_DATASETS},
-    {"subdir": "ptycho/{scan3}", "ends_with": ".h5", "skip_ends_with": RUNTABLE_MASTER_SUFFIX,
-     "pick": "first", "file_per_dp": True, "datasets": RUNTABLE_IMAGE_DATASETS},
-    {"subdir": "SAXS/{scan}",    "ends_with": ".h5", "skip_ends_with": RUNTABLE_MASTER_SUFFIX,
-     "pick": "first", "file_per_dp": True, "datasets": RUNTABLE_IMAGE_DATASETS},
-    {"subdir": "SAXS/{scan3}",   "ends_with": ".h5", "skip_ends_with": RUNTABLE_MASTER_SUFFIX,
+    {"subdir": "{datadir}/{scan3}", "ends_with": ".h5", "skip_ends_with": RUNTABLE_MASTER_SUFFIX,
      "pick": "first", "file_per_dp": True, "datasets": RUNTABLE_IMAGE_DATASETS},
 )
 
@@ -85,16 +99,12 @@ RUNTABLE_IMAGE_SOURCES = (
 RUNTABLE_NOMINAL_POSITIONS = "/entry/sample/positions"
 RUNTABLE_SCATTER_SOURCES = (
     {"subdir": "preproc/{scan}", "contains": "_para.", "pick": "newest",
-     "x": "/ppX", "y": "/ppY", "scale": 1e6},
+     "x": "/ppX", "y": "/ppY", "scale": 1e6, "only_datadir": "ptycho"},
     {"subdir": "results/{scan}", "contains": "_para.", "pick": "newest",
-     "x": "/ppX", "y": "/ppY", "scale": 1e6},
-    {"subdir": "ptycho/{scan}",  "ends_with": RUNTABLE_MASTER_SUFFIX, "pick": "first",
+     "x": "/ppX", "y": "/ppY", "scale": 1e6, "only_datadir": "ptycho"},
+    {"subdir": "{datadir}/{scan}",  "ends_with": RUNTABLE_MASTER_SUFFIX, "pick": "first",
      "xy": RUNTABLE_NOMINAL_POSITIONS, "scale": 1e3, "nominal": True},
-    {"subdir": "ptycho/{scan3}", "ends_with": RUNTABLE_MASTER_SUFFIX, "pick": "first",
-     "xy": RUNTABLE_NOMINAL_POSITIONS, "scale": 1e3, "nominal": True},
-    {"subdir": "SAXS/{scan}",    "ends_with": RUNTABLE_MASTER_SUFFIX, "pick": "first",
-     "xy": RUNTABLE_NOMINAL_POSITIONS, "scale": 1e3, "nominal": True},
-    {"subdir": "SAXS/{scan3}",   "ends_with": RUNTABLE_MASTER_SUFFIX, "pick": "first",
+    {"subdir": "{datadir}/{scan3}", "ends_with": RUNTABLE_MASTER_SUFFIX, "pick": "first",
      "xy": RUNTABLE_NOMINAL_POSITIONS, "scale": 1e3, "nominal": True},
 )
 
@@ -102,6 +112,14 @@ RUNTABLE_NO_FILE_TEXT = "no file found"
 RUNTABLE_FONT_POINT_SIZE = 10
 RUNTABLE_SLICE_TOTAL_EMPTY = "/-"
 RUNTABLE_TOTALS_TEXT = "Total diffraction patterns: %s, Total positions: %s"
+HISTOGRAM_WIDTH = 100   # histogram/LUT panel of every image plot; pyqtgraph's default is ~160
+
+# Main viewer: how many recently shown images are kept in memory
+IMAGE_BUFFER_SIZE = 3
+SAMPLE_NAME_DATASET = "/entry/sample/sample_name"
+
+# Tree columns: the narrow widths 'Contract' returns to
+TREE_COLUMN_WIDTHS = (50, 85, 50, 100)   # scan, param folder, recon, sample
 
 # scan_step_size motor -> (displayed unit, multiplier from the unit in the csv).
 # Everything not listed here is a real motor, stored in mm and shown in microns.
@@ -122,8 +140,8 @@ GOODNESS_COLORS = {
     'bad': QColor(255, 199, 206),        # light red
 }
 
-# Runtable row with a recon file but no scan goodness set yet: paler than 'good'
-RECON_EXISTS_COLOR = QColor(232, 248, 237)
+# Runtable row marked 'good' in its good/bad column
+MARKED_GOOD_COLOR = QColor(189, 215, 238)  # light blue
 
 
 # ----------------------------------------------------------------------
@@ -229,7 +247,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         self.log_csv_df = None         # full DataFrame, only used by the viewer
         self.log_csv_ok = False        # the flag gating every log csv feature
         self._log_sample_by_scan = {}  # "S0042" -> sample name
-        self._log_bad_by_scan = {}     # "S0042" -> bool, mirrors scan_bad_list.csv
+        self._log_status_by_scan = {}  # "S0042" -> SCAN_STATUSES entry, mirrors scan_bad_list.csv
         self._log_csv_stat = None      # (st_mtime, st_size) guard
         self.runtable_window = None    # non-blocking viewer, kept alive on self
         self._image_stack_windows = []  # non-blocking builder windows, kept alive on self
@@ -241,14 +259,21 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         self._runtable_image_plot = None   # ImagePlotWidget, left
         self._runtable_scatter = None      # pg.ScatterPlotItem, right
         self._runtable_plot_scan = None    # scan string currently plotted
-        self._runtable_img_source = None   # (scan, Path, dataset name) cache
+        self._runtable_img_source = None   # file layout dict, see _runtable_load_image
+        self._runtable_data_dir = RUNTABLE_DATA_DIRS[0]  # the "data directory" box
         self._runtable_dir_cache = {}      # folder -> DirEntry list, per refresh
         self._runtable_image_error = None  # unreadable-file message, or None
         self._runtable_scatter_error = None
         self._runtable_total_dp = None     # patterns in the scan, None if unknown
         self._runtable_total_pos = None    # scan positions, None if unknown
 
+        # Main viewer: the last IMAGE_BUFFER_SIZE images read from disk, keyed
+        # on (path, image choice, mtime, size) -> (data, pixel size, positions)
+        self._image_buffer = OrderedDict()
+
         self.treeWidget_fileStructure.installEventFilter(self)
+        # Right-click must not select (and so load) a row; see eventFilter
+        self.treeWidget_fileStructure.viewport().installEventFilter(self)
 
         self._initialize_empty_data_containers()
         self._set_scan_watcher_ui('gray')
@@ -286,13 +311,31 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         self.treeWidget_fileStructure.viewport().setMouseTracking(True)
 
         # Set initial column widths (pixels)
-        self.treeWidget_fileStructure.setColumnWidth(0, 50)  # Scan column
-        self.treeWidget_fileStructure.setColumnWidth(1, 85)  # Param folder
-        self.treeWidget_fileStructure.setColumnWidth(2, 50)  # Recon file
-        self.treeWidget_fileStructure.setColumnWidth(3, 100)  # Sample name
+        for col, width in enumerate(TREE_COLUMN_WIDTHS):
+            self.treeWidget_fileStructure.setColumnWidth(col, width)
 
-        # header = self.treeWidget_fileStructure.header()
-        # header.setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
+        # Right-click a column number: Expand (fit the text) / Contract
+        header = self.treeWidget_fileStructure.header()
+        header.setContextMenuPolicy(Qt.CustomContextMenu)
+        header.customContextMenuRequested.connect(self.on_tree_header_right_click)
+
+
+    def on_tree_header_right_click(self, pos):
+        tree = self.treeWidget_fileStructure
+        col = tree.header().logicalIndexAt(pos)
+        if col < 0:
+            return
+
+        menu = QtWidgets.QMenu(self)
+        expand = menu.addAction("Expand")
+        contract = menu.addAction("Contract")
+        chosen = menu.exec_(tree.header().mapToGlobal(pos))
+
+        if chosen is expand:
+            # Wide enough for every row's text and the header, so nothing elides
+            tree.resizeColumnToContents(col)
+        elif chosen is contract and col < len(TREE_COLUMN_WIDTHS):
+            tree.setColumnWidth(col, TREE_COLUMN_WIDTHS[col])
 
 
     def _connect_signals(self):
@@ -328,6 +371,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             transpose_checkbox=self.checkBox_transpose,
             log_checkbox=self.checkBox_logCmap,
         )
+        self.plot.set_histogram_width(HISTOGRAM_WIDTH)
         # App-specific menu entries, above the widget's own block
         self.plot.add_menu_action(
             "Copy Param Folder Path", self._copy_current_param_path, at_top=True
@@ -399,6 +443,11 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         if state is not None:
             self.restoreState(state)
 
+        # Tree | plot divider; first run starts at the old 3:5 split
+        splitter_state = settings.value("main_splitter_state")
+        if splitter_state is None or not self.splitter_main.restoreState(splitter_state):
+            self.splitter_main.setSizes([300, 500])
+
 
     def show_secret_features(self):
         dlg = QtWidgets.QDialog(self)
@@ -411,6 +460,10 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         edit.setPlainText(f"""
         Hidden Features / Shortcuts
                           
+        Layout
+        --- Drag the divider between tree and plot to resize them
+        --- Right-click a tree column number → Expand (fit text) / Contract
+
         Populating
         --- Set Base Path and click Populate tree to start
         --- Populate tree is slow:
@@ -424,6 +477,8 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         --- Right click column 0 → refresh scan
         --- Right click column 1 → switch parameter folder
         --- Right click column 2 → switch recon file
+        --- Right click loads nothing until a menu option is picked
+        --- Last 3 images are kept in memory, so going back is instant
                           
         Plot
         --- Click on two points to get distance and lineout
@@ -432,21 +487,27 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         --- By default, probe viewer is centered on mode 0, and the right-click menu can turn this off
         --- Right-click menu can copy parameter folder string (Ndp256...) or full path
         --- Right-click menu can change default zoom behavior ("View All" resets the zoom)
+        --- "Copy to Clipboard" (above Export) copies the view as shown, as PNG
 
         Scan goodness
         --- Row color shows scan goodness, tracked as txt file in scan folder
         --- Green is a good ptycho recon, yellow marks a scan to reanalyze, red is bad data
         
         Sample names
-        --- Taken from the log csv first, then old 'runtable_full_.csv', then a dash
+        --- Log csv, then old 'runtable_full_.csv', then the raw data filename,
+        ----- then /entry/sample/sample_name in master.h5, then in a data .h5, then a dash
         --- Log/runtable files must be located in parent of base path
 
         Log CSV / Runtable
         --- On Populate tree or Load tree, searches parent of base path for .csv files
         --- Duplicate scan numbers use the last row in the file
         --- "View Runtable" opens a filtered, color-coded table in its own window
-        ----- Red means ignore this run. Yellow means needs reconstruction. Green means all good
-        ----- "Bad" checkbox saved between sessions, allows manual control
+        ----- Click "good/bad" to cycle: unchecked → good → reanalyze → bad (saved to scan_bad_list.csv)
+        ----- Red: marked bad, or completed partial/no. Yellow: reanalyze
+        ----- Blue: marked good. Green: has a ptycho recon. No color: neither
+        ----- "optic" column is optics_name from the log csv
+        ----- "data directory" (ptycho/SAXS/WAXS or typed) picks the raw folder the plots read
+        ----- Slice runs across every data file in the scan folder
         ------- Blue positions are nominal, taken from a master.h5 when no "_para." file is found
 
         Create Image Stack
@@ -794,6 +855,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
 
         settings.setValue("window_geometry", self.saveGeometry())
         settings.setValue("window_state", self.saveState())
+        settings.setValue("main_splitter_state", self.splitter_main.saveState())
 
         if getattr(self, "scan_watcher", None) is not None:
             self.scan_watcher.stop()
@@ -913,8 +975,9 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
     def get_sample_name_for_scan(self, scan_path: Path):
         """
         Return sample name for a scan folder S#### if available.
-        Tries the log csv, then the runtable, then falls back to parsing a
-        filename directly.
+        Tries the log csv, then the runtable, then parsing a raw data filename,
+        then /entry/sample/sample_name in the master file, and last the same
+        path in the data h5 files. Any missing file or dataset is just a miss.
         """
         try:
             scan_num = int(scan_path.name[1:])
@@ -943,19 +1006,63 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         if not fs_budget.is_dir(run_dir):
             return None
 
-        hits = fs_budget.glob(run_dir, "*00001.h5")
-        if not hits:
+        try:
+            names = sorted(e.name for e in fs_budget.scandir(run_dir))
+        except OSError:
             return None
 
-        stem = hits[0].stem
+        # --- from a data filename: <sample>_<scan>_00001.h5 ---
+        first = [n for n in names if n.endswith("00001.h5")]
+        if first:
+            sample_name = self._sample_name_from_filename(Path(first[0]).stem, scan_num)
+            if sample_name:
+                return sample_name
+
+        # --- master file, then the data files ---
+        masters = [n for n in names if n.endswith(RUNTABLE_MASTER_SUFFIX)]
+        data_files = [n for n in names
+                      if n.endswith(".h5") and not n.endswith(RUNTABLE_MASTER_SUFFIX)]
+        for name in masters[:1] + data_files[:1]:
+            sample_name = self._read_h5_sample_name(run_dir / name)
+            if sample_name:
+                return sample_name
+
+        return None
+
+
+    @staticmethod
+    def _sample_name_from_filename(stem, scan_num):
+        """
+        'AP_EHEA1_30um_4731_00001' -> 'AP_EHEA1_30um'. The scan number is an
+        exact token (4 digits, or 3 in older runs); failing that, the old rule
+        of a token ending in the 3-digit number, glued to the sample name.
+        """
         parts = stem.split("_")
+        for token in (f"{scan_num:04d}", f"{scan_num:03d}", str(scan_num)):
+            if token in parts[1:]:
+                return "_".join(parts[:parts.index(token, 1)]) or None
         for i, p in enumerate(parts):
             if p.endswith(f"{scan_num:03d}"):
                 sample_name = ("_".join(parts[:i]) + "_" + p[:-3]) if i > 0 else p[:-3]
-                print(sample_name)
-                return sample_name or None
-
+                return sample_name.strip("_") or None
         return None
+
+
+    @staticmethod
+    def _read_h5_sample_name(path):
+        """SAMPLE_NAME_DATASET from an h5 file, or None on any failure."""
+        try:
+            fs_budget.charge_data_read(path)
+            with h5py.File(path, "r") as f:
+                value = f[SAMPLE_NAME_DATASET][()]
+        except Exception:
+            return None
+        if isinstance(value, np.ndarray):
+            value = value.ravel()[0] if value.size else None
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
+        value = None if value is None else str(value).strip()
+        return value or None
 
 
     # ------------------------------------------------------------------
@@ -972,7 +1079,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         self.log_csv_df = None
         self.log_csv_ok = False
         self._log_sample_by_scan = {}
-        self._log_bad_by_scan = {}
+        self._log_status_by_scan = {}
         self._log_csv_stat = None
 
 
@@ -1158,11 +1265,14 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
 
     def load_scan_bad_list(self):
         """
-        Read scan_bad_list.csv into self._log_bad_by_scan. A missing or
+        Read scan_bad_list.csv into self._log_status_by_scan. A missing or
         unreadable file just leaves the mapping empty; it gets created by
         the next save.
+
+        A list written before the four-state column existed has only 'is bad',
+        which maps to 'bad' or 'unchecked'.
         """
-        self._log_bad_by_scan = {}
+        self._log_status_by_scan = {}
 
         path = self.scan_bad_list_path
         if path is None or not fs_budget.exists(path):
@@ -1175,14 +1285,28 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             print(f"Failed to load {SCAN_BAD_LIST_FILENAME}: {exc}")
             return
 
-        if SCAN_BAD_SCAN_COL not in df.columns or SCAN_BAD_FLAG_COL not in df.columns:
+        if SCAN_BAD_SCAN_COL not in df.columns:
             print(f"{SCAN_BAD_LIST_FILENAME} has unexpected columns, ignoring")
             return
 
-        for scan, flag in zip(df[SCAN_BAD_SCAN_COL], df[SCAN_BAD_FLAG_COL]):
+        statuses = df[SCAN_STATUS_COL] if SCAN_STATUS_COL in df.columns else None
+        flags = df[SCAN_BAD_FLAG_COL] if SCAN_BAD_FLAG_COL in df.columns else None
+        if statuses is None and flags is None:
+            print(f"{SCAN_BAD_LIST_FILENAME} has unexpected columns, ignoring")
+            return
+
+        for i, scan in enumerate(df[SCAN_BAD_SCAN_COL]):
             scan_key = str(scan).strip()
-            if scan_key:
-                self._log_bad_by_scan[scan_key] = str(flag).strip().lower() == "yes"
+            if not scan_key:
+                continue
+            status = None
+            if statuses is not None and pd.notna(statuses.iloc[i]):
+                status = str(statuses.iloc[i]).strip().lower()
+            if status not in SCAN_STATUSES:
+                # old-style list, or a blank/unknown status cell
+                is_bad = flags is not None and str(flags.iloc[i]).strip().lower() == "yes"
+                status = "bad" if is_bad else "unchecked"
+            self._log_status_by_scan[scan_key] = status
 
 
     def _log_completed_by_scan(self):
@@ -1199,26 +1323,14 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         return completed
 
 
-    def _refresh_bad_state_from_colors(self):
-        """
-        Re-derive 'is bad' for every scan in the log csv from its current
-        runtable color, so the saved list always mirrors the checkboxes.
-        """
-        completed = self._log_completed_by_scan()
-        for scan_key in self._log_sample_by_scan:
-            color = self._runtable_row_color(
-                scan_key,
-                completed.get(scan_key),
-                marked_bad=self._log_bad_by_scan.get(scan_key, False),
-            )
-            self._log_bad_by_scan[scan_key] = color == GOODNESS_COLORS['bad']
-
-
     def save_scan_bad_list(self):
         """
         Write scan_bad_list.csv next to the log csv, creating it if it does
         not exist yet. Called after the tree is built, when the runtable is
         refreshed or closed, and when the main window closes.
+
+        'status' is the mark the user set; 'is bad' is yes whenever the row is
+        red (marked bad, or completed partial/no), as older versions wrote it.
         """
         if not self.log_csv_ok:
             return
@@ -1227,19 +1339,22 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         if path is None:
             return
 
-        self._refresh_bad_state_from_colors()
-
-        rows = [
-            {SCAN_BAD_SCAN_COL: scan_key,
-             SCAN_BAD_FLAG_COL: "yes" if self._log_bad_by_scan.get(scan_key) else "no"}
-            for scan_key in self._log_sample_by_scan
-        ]
+        completed = self._log_completed_by_scan()
+        rows = []
+        for scan_key in self._log_sample_by_scan:
+            status = self._log_status_by_scan.get(scan_key, "unchecked")
+            color = self._runtable_row_color(scan_key, completed.get(scan_key), status)
+            rows.append({
+                SCAN_BAD_SCAN_COL: scan_key,
+                SCAN_BAD_FLAG_COL: "yes" if color == GOODNESS_COLORS['bad'] else "no",
+                SCAN_STATUS_COL: status,
+            })
 
         try:
             fs_budget.charge_write(path)
-            pd.DataFrame(rows, columns=[SCAN_BAD_SCAN_COL, SCAN_BAD_FLAG_COL]).to_csv(
-                path, index=False
-            )
+            pd.DataFrame(
+                rows, columns=[SCAN_BAD_SCAN_COL, SCAN_BAD_FLAG_COL, SCAN_STATUS_COL]
+            ).to_csv(path, index=False)
         except Exception as exc:
             print(f"Failed to save {SCAN_BAD_LIST_FILENAME}: {exc}")
             return
@@ -1367,36 +1482,27 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         return headers + [self._step_column_header(m) for m in step_motors], step_motors
 
 
-    def _runtable_row_color(self, scan_key, completed_value, marked_bad=False):
+    def _runtable_row_color(self, scan_key, completed_value, status="unchecked"):
         """
-        Row color for the runtable, applied in increasing precedence:
-        scan goodness, then whether a recon file exists, then partially
-        completed, and finally the manual 'bad' checkbox / scan_bad_list.csv.
-        Note that an 'is bad' of no never clears a color the other rules
-        produced. A completed value of "no" is left alone here rather than
-        marked bad, since it also covers scans still being measured.
+        Row color for the runtable, highest precedence first:
+          red    - marked bad, or completed is partial/no
+          yellow - marked reanalyze
+          blue   - marked good
+          green  - has a ptycho recon file in the tree
+          none   - otherwise
         """
+        completed = "" if completed_value is None else str(completed_value).strip().lower()
+        if status == "bad" or completed in ("partial", "no"):
+            return GOODNESS_COLORS['bad']
+        if status == "reanalyze":
+            return GOODNESS_COLORS['reanalyze']
+        if status == "good":
+            return MARKED_GOOD_COLOR
+
         row_item = self._scan_row_items.get(scan_key)
-
-        color = None
-        if row_item is not None:
-            goodness = row_item.data(0, Qt.UserRole + 1)
-            color = GOODNESS_COLORS.get(goodness)
-
-        # No recon file in the tree (including scans absent from the tree)
-        if row_item is None or not isinstance(row_item.data(2, Qt.UserRole), Path):
-            color = GOODNESS_COLORS['reanalyze']
-        elif color is None:
-            # Analyzed, but no scan goodness set yet
-            color = RECON_EXISTS_COLOR
-
-        if completed_value is not None and str(completed_value).strip().lower() == "partial":
-            color = GOODNESS_COLORS['bad']
-
-        if marked_bad:
-            color = GOODNESS_COLORS['bad']
-
-        return color
+        if row_item is not None and isinstance(row_item.data(2, Qt.UserRole), Path):
+            return GOODNESS_COLORS['good']
+        return None
 
 
     def _rebuild_runtable_table(self):
@@ -1420,10 +1526,11 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             headers, step_motors = self._runtable_columns(df)
             plain_cols = len(headers) - len(step_motors)
             ztrans_col = len(headers)
-            bad_col = ztrans_col + 1
+            status_col = ztrans_col + 1
 
+            labels = [LOG_CSV_HEADER_NAMES.get(h, h) for h in headers]
             table.setColumnCount(len(headers) + 2)
-            table.setHorizontalHeaderLabels(headers + [RUNTABLE_ZTRANS_COL, RUNTABLE_BAD_HEADER])
+            table.setHorizontalHeaderLabels(labels + [RUNTABLE_ZTRANS_COL, RUNTABLE_BAD_HEADER])
             table.setRowCount(len(df))
 
             completed = df["completed"] if "completed" in df.columns else None
@@ -1449,17 +1556,11 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
                 if completed_value is not None and pd.isna(completed_value):
                     completed_value = None
 
-                color = self._runtable_row_color(
-                    scan_key,
-                    completed_value,
-                    marked_bad=self._log_bad_by_scan.get(scan_key, False),
-                )
-                is_bad = color == GOODNESS_COLORS['bad']
-                self._log_bad_by_scan[scan_key] = is_bad
-
-                table.setItem(row, bad_col,
-                              self._make_runtable_bad_item(scan_key, completed_value, is_bad))
-                self._color_runtable_row(row, color)
+                status = self._log_status_by_scan.get(scan_key, "unchecked")
+                table.setItem(row, status_col,
+                              self._make_runtable_status_item(scan_key, completed_value, status))
+                self._color_runtable_row(
+                    row, self._runtable_row_color(scan_key, completed_value, status))
 
             table.setSortingEnabled(True)
             table.resizeColumnsToContents()
@@ -1528,47 +1629,46 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
                 item.setBackground(brush)
 
 
-    def _make_runtable_bad_item(self, scan_key, completed_value, is_bad):
+    @staticmethod
+    def _make_runtable_status_item(scan_key, completed_value, status):
         """
-        The 'bad' cell: a bare checkbox. The scan and its completed value ride
-        along on the item so a toggle still works after the table is sorted.
+        The good/bad cell. A click cycles it through SCAN_STATUSES (see
+        _on_runtable_cell_clicked). The scan and its completed value ride along
+        on the item so a click still works after the table is sorted.
         """
-        item = QtWidgets.QTableWidgetItem()
-        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
-        item.setCheckState(Qt.Checked if is_bad else Qt.Unchecked)
-        item.setTextAlignment(Qt.AlignCenter)
+        item = QtWidgets.QTableWidgetItem(SCAN_STATUS_TEXT[status])
+        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        item.setToolTip("Click to cycle: unchecked, good, reanalyze, bad")
         item.setData(Qt.UserRole, scan_key)
         item.setData(Qt.UserRole + 1,
                      None if completed_value is None else str(completed_value))
+        item.setData(Qt.UserRole + 2, status)
         return item
 
 
-    def _on_runtable_item_changed(self, item):
-        """
-        Handle a manual toggle of the 'bad' checkbox: recolor the row and
-        remember the choice. Checking always turns the row red; unchecking
-        only clears it if no other rule was making it red, in which case the
-        box snaps back so it always agrees with the color.
-        """
-        if self._runtable_updating:
+    def _on_runtable_cell_clicked(self, row, column):
+        """Advance the clicked good/bad cell to its next state and recolor."""
+        table = self.tableWidget_runtable
+        if self._runtable_updating or column != table.columnCount() - 1:
             return
-        if item.column() != self.tableWidget_runtable.columnCount() - 1:
+        item = table.item(row, column)
+        if item is None or item.data(Qt.UserRole) is None:
             return
 
         scan_key = item.data(Qt.UserRole)
-        checked = item.checkState() == Qt.Checked
-
-        color = self._runtable_row_color(
-            scan_key, item.data(Qt.UserRole + 1), marked_bad=checked
-        )
-        is_bad = color == GOODNESS_COLORS['bad']
-        self._log_bad_by_scan[scan_key] = is_bad
+        status = item.data(Qt.UserRole + 2)
+        index = SCAN_STATUSES.index(status) if status in SCAN_STATUSES else 0
+        status = SCAN_STATUSES[(index + 1) % len(SCAN_STATUSES)]
+        self._log_status_by_scan[scan_key] = status
 
         self._runtable_updating = True
         try:
-            if is_bad != checked:
-                item.setCheckState(Qt.Checked if is_bad else Qt.Unchecked)
-            self._color_runtable_row(item.row(), color)
+            item.setText(SCAN_STATUS_TEXT[status])
+            item.setData(Qt.UserRole + 2, status)
+            # item.row(), not row: with the table sorted on this column the
+            # new text may already have moved the row
+            self._color_runtable_row(
+                item.row(), self._runtable_row_color(scan_key, item.data(Qt.UserRole + 1), status))
         finally:
             self._runtable_updating = False
 
@@ -1639,7 +1739,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             self.tableWidget_runtable.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
             self.tableWidget_runtable.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
             self.tableWidget_runtable.verticalHeader().setVisible(False)
-            self.tableWidget_runtable.itemChanged.connect(self._on_runtable_item_changed)
+            self.tableWidget_runtable.cellClicked.connect(self._on_runtable_cell_clicked)
             self.tableWidget_runtable.itemSelectionChanged.connect(
                 self._on_runtable_row_selected
             )
@@ -1665,9 +1765,23 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             )
             plots_btn.toggled.connect(self._on_runtable_show_plots_toggled)
 
+            # Which raw data folder the plots read: pick one or type your own
+            self.comboBox_runtableDataDir = QtWidgets.QComboBox()
+            self.comboBox_runtableDataDir.setEditable(True)
+            self.comboBox_runtableDataDir.addItems(RUNTABLE_DATA_DIRS)
+            self.comboBox_runtableDataDir.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+            self.comboBox_runtableDataDir.setToolTip(
+                "Folder next to the base path that the plots read raw data from"
+            )
+            self.comboBox_runtableDataDir.lineEdit().editingFinished.connect(
+                self._on_runtable_data_dir_changed)
+            self.comboBox_runtableDataDir.activated.connect(self._on_runtable_data_dir_changed)
+
             btn_row.addWidget(close_btn)
             btn_row.addWidget(refresh_btn)
             btn_row.addWidget(plots_btn)
+            btn_row.addWidget(QtWidgets.QLabel("data directory"))
+            btn_row.addWidget(self.comboBox_runtableDataDir)
             btn_row.addWidget(self._build_runtable_plot_controls())
             btn_row.addStretch()
             layout.addLayout(btn_row)
@@ -1679,6 +1793,21 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         self.runtable_window.show()
         self.runtable_window.raise_()
         self.runtable_window.activateWindow()
+
+
+    def _on_runtable_data_dir_changed(self, *_):
+        """Re-read the plots from the newly chosen data directory."""
+        text = self.comboBox_runtableDataDir.currentText().strip().strip("/\\")
+        if not text:
+            text = RUNTABLE_DATA_DIRS[0]
+            self.comboBox_runtableDataDir.setEditText(text)
+        if text == self._runtable_data_dir:
+            return
+        self._runtable_data_dir = text
+        self._runtable_img_source = None
+        if self._runtable_plot_panel is not None and not self._runtable_plot_panel.isHidden():
+            self._runtable_plot_scan = None    # force a replot of the same row
+            self._on_runtable_row_selected()
 
 
     def on_runtable_refresh(self):
@@ -1775,6 +1904,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             log_checkbox=self.checkBox_runtableLog,
             transpose_checkbox=self.checkBox_runtableTranspose,
         )
+        self._runtable_image_plot.set_histogram_width(HISTOGRAM_WIDTH)
         left_layout.addWidget(self._runtable_image_plot)
         plots.addWidget(left)
 
@@ -1825,7 +1955,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         """
         The scan string of the selected runtable row, or None.
 
-        Read off the checkbox column, where _make_runtable_bad_item stashed it
+        Read off the good/bad column, where _make_runtable_status_item stashed it
         so it survives sorting, falling back to the visible first column.
         """
         table = self.tableWidget_runtable
@@ -1939,8 +2069,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         plot = self._runtable_image_plot
         index = self.spinBox_runtableSlice.value()
 
-        data, path, counts, source, error = self._runtable_load_image(scan_str, index)
-        total_dp, total_dp_read = counts
+        data, path, total_dp, source, error = self._runtable_load_image(scan_str, index)
 
         self._runtable_image_error = error
         self._runtable_total_dp = None if data is None else total_dp
@@ -1956,11 +2085,10 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             return
 
         self._runtable_img_source = source
-        # Only what this file can page through, which the loader already
-        # clamped the read to; keep the spinbox agreeing with what is on screen
-        self._set_runtable_slice_range(total_dp_read,
-                                       min(index, max(0, total_dp_read - 1)))
-        self.label_runtableSliceTotal.setText(f"/{total_dp_read}")
+        # The loader already clamped the read into range; keep the spinbox
+        # agreeing with what is on screen
+        self._set_runtable_slice_range(total_dp, min(index, max(0, total_dp - 1)))
+        self.label_runtableSliceTotal.setText(f"/{total_dp}")
         plot.set_title(str(path))
         plot.set_image(data)
 
@@ -1991,19 +2119,29 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
 
     # ---- file resolution for the plot pane ----
 
-    def _runtable_pick_file(self, scan_str, source):
-        """
-        Resolve one RUNTABLE_*_SOURCES entry to (file, number of candidates).
+    def _runtable_sources(self, sources):
+        """The entries of sources that apply to the current data directory."""
+        datadir = self._runtable_data_dir
+        return [src for src in sources
+                if src.get("only_datadir") in (None, datadir)]
 
-        The count is what tells a stacked scan from one written a file per
-        pattern. A missing base path, a missing directory or an empty
-        directory are all just a miss -- (None, 0) -- so the caller can move
-        on to the next source.
+
+    def _runtable_pick_files(self, scan_str, source):
+        """
+        Resolve one RUNTABLE_*_SOURCES entry to a list of files.
+
+        'newest' gives at most one file; 'first' gives every match in name
+        order. A missing base path, a missing directory or an empty directory
+        are all just a miss -- [] -- so the caller can move on to the next
+        source.
         """
         if self.base_path is None:
-            return None, 0
+            return []
 
-        subdir = source["subdir"].format(scan=scan_str, scan3=scan_str[2:])
+        subdir = source["subdir"].format(
+            scan=scan_str, scan3=scan_str[2:],
+            datadir=self._runtable_data_dir,
+        )
         folder = self.base_path.parent / subdir
         contains = source.get("contains")
         ends_with = source.get("ends_with")
@@ -2023,23 +2161,29 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             hits = [e for e in self._runtable_list_dir(folder) if wanted(e)]
 
             if not hits:
-                return None, 0
+                return []
             if source["pick"] == "newest":
                 # One charged stat per candidate. DirEntry.stat() would be free
                 # on Windows but is a real round trip on Linux/NFS, so we pay
                 # for it openly rather than relying on the platform.
                 newest = max(hits, key=lambda e: fs_budget.stat(e.path).st_mtime)
-                return Path(newest.path), len(hits)
-            return sorted(Path(e.path) for e in hits)[0], len(hits)
+                return [Path(newest.path)]
+            return sorted(Path(e.path) for e in hits)
         except OSError:
-            return None, 0
+            return []
+
+
+    def _runtable_pick_file(self, scan_str, source):
+        """First file of _runtable_pick_files, and how many there were."""
+        files = self._runtable_pick_files(scan_str, source)
+        return (files[0] if files else None), len(files)
 
 
     def _runtable_list_dir(self, folder):
         """
         One directory read per folder, per plot refresh.
 
-        RUNTABLE_IMAGE_SOURCES and RUNTABLE_SCATTER_SOURCES name the SAME six
+        RUNTABLE_IMAGE_SOURCES and RUNTABLE_SCATTER_SOURCES name the SAME
         folders, so without this cache a single refresh enumerated each of
         them twice - once for the image pane and once for the scatter pane.
         """
@@ -2099,16 +2243,55 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
         return None, None
 
 
+    @staticmethod
+    def _count_runtable_slices(path, dataset_names):
+        """
+        Patterns in one file without reading any of them: (count, dataset
+        name), or (None, None) when the file or dataset is missing/unreadable.
+        """
+        try:
+            fs_budget.charge_data_read(path)
+            with h5py.File(path, "r") as f:
+                for name in dataset_names:
+                    if name not in f:
+                        continue
+                    dset = f[name]
+                    if dset.ndim == 2:
+                        return 1, name
+                    if dset.ndim == 3 and dset.shape[0] > 0:
+                        return int(dset.shape[0]), name
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+        return None, None
+
+
+    @staticmethod
+    def _locate_runtable_slice(source, index):
+        """
+        Map a scan-wide slice index to (file, index within that file).
+
+        Every file but the last is taken to hold source['per_file'] patterns,
+        which is how the detector writes them; the last holds
+        source['last_file'].
+        """
+        files, per, last = source["files"], source["per_file"], source["last_file"]
+        index = min(max(index, 0), max(0, source["total"] - 1))
+        fi = min(index // per, len(files) - 1)
+        local = index - fi * per
+        n_here = last if fi == len(files) - 1 else per
+        return files[fi], min(local, n_here - 1)
+
+
     def _runtable_load_image(self, scan_str, index):
         """
         Find and read a diffraction pattern for one scan.
 
-        Returns (data, path, counts, source, error). counts is
-        (total_dp, total_dp_read): how many patterns the scan holds, and how
-        many of them this file lets us page through. The two differ only for a
-        raw detector folder written one file per pattern, where the file count
-        is the total but only the first file is read. source is the
-        (scan, path, dataset name, total_dp, total_dp_read) tuple to cache.
+        Returns (data, path, total_dp, source, error). total_dp is how many
+        patterns the scan holds. In a raw detector folder holding several
+        files that count runs across all of them, in name order, and index
+        picks the file as well as the slice within it. source is the dict to
+        cache for the next slice change: scan, files, dataset name, per_file,
+        last_file and total.
 
         When nothing could be read the first four are empty and error carries
         the first real read failure, if there was one -- a scan with simply no
@@ -2121,34 +2304,51 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
                 errors.append(error)
 
         cached = self._runtable_img_source
-        if cached is not None and cached[0] == scan_str:
-            counts = (cached[3], cached[4])
-            result, error = self._read_runtable_slice(
-                cached[1], (cached[2],), min(max(index, 0), max(0, counts[1] - 1))
-            )
+        if cached is not None and cached["scan"] == scan_str:
+            path, local = self._locate_runtable_slice(cached, index)
+            result, error = self._read_runtable_slice(path, (cached["name"],), local)
             if result is not None:
-                return result[0], cached[1], counts, cached, None
+                return result[0], path, cached["total"], cached, None
             note(error)
 
-        for source in RUNTABLE_IMAGE_SOURCES:
-            path, n_hits = self._runtable_pick_file(scan_str, source)
-            if path is None:
+        for source in self._runtable_sources(RUNTABLE_IMAGE_SOURCES):
+            files = self._runtable_pick_files(scan_str, source)
+            if not files:
                 continue
 
-            # One pattern per file: only ever the first file, index 0
-            per_file = bool(source.get("file_per_dp")) and n_hits > 1
-            result, error = self._read_runtable_slice(
-                path, source["datasets"], 0 if per_file else index
-            )
+            if source.get("file_per_dp") and len(files) > 1:
+                # Count from the first and last file only: two cheap metadata
+                # reads, whatever the number of files
+                per, name = self._count_runtable_slices(files[0], source["datasets"])
+                if per is None:
+                    result, error = self._read_runtable_slice(files[0], source["datasets"], 0)
+                    note(error)
+                    continue
+                last, _ = self._count_runtable_slices(files[-1], (name,))
+                if last is None:
+                    last = per
+                layout = {"scan": scan_str, "files": files, "name": name,
+                          "per_file": per, "last_file": last,
+                          "total": per * (len(files) - 1) + last}
+                path, local = self._locate_runtable_slice(layout, index)
+                result, error = self._read_runtable_slice(path, (name,), local)
+                if result is None:
+                    note(error)
+                    continue
+                return result[0], path, layout["total"], layout, None
+
+            path = files[0]
+            result, error = self._read_runtable_slice(path, source["datasets"], index)
             if result is None:
                 note(error)
                 continue
 
             data, n_slices, name = result
-            counts = (n_hits, 1) if per_file else (n_slices, n_slices)
-            return data, path, counts, (scan_str, path, name) + counts, None
+            layout = {"scan": scan_str, "files": [path], "name": name,
+                      "per_file": n_slices, "last_file": n_slices, "total": n_slices}
+            return data, path, n_slices, layout, None
 
-        return None, None, (0, 0), None, (errors[0] if errors else None)
+        return None, None, 0, None, (errors[0] if errors else None)
 
 
     @staticmethod
@@ -2216,7 +2416,7 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
             if error and error not in errors:
                 errors.append(error)
 
-        for source in RUNTABLE_SCATTER_SOURCES:
+        for source in self._runtable_sources(RUNTABLE_SCATTER_SOURCES):
             path, _n_hits = self._runtable_pick_file(scan_str, source)
             if path is None:
                 continue
@@ -2344,10 +2544,25 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
 
         self.file_load_path = self.resolve_display_path(file_path, extension)
 
-        if not fs_budget.exists(self.file_load_path):
+        # stat() rather than exists(): same single round trip, and the mtime
+        # and size let the buffer notice a file rewritten in place
+        try:
+            st = fs_budget.stat(self.file_load_path)
+        except OSError:
             return None
 
-        obj, pixel_size_m, positions_px = self.read_image_and_pixel_size(self.file_load_path, extension)
+        key = (str(self.file_load_path), extension, st.st_mtime, st.st_size)
+        cached = self._image_buffer.get(key)
+        if cached is not None:
+            self._image_buffer.move_to_end(key)
+            obj, pixel_size_m, positions_px = cached
+        else:
+            obj, pixel_size_m, positions_px = self.read_image_and_pixel_size(
+                self.file_load_path, extension)
+            self._image_buffer[key] = (obj, pixel_size_m, positions_px)
+            while len(self._image_buffer) > IMAGE_BUFFER_SIZE:
+                self._image_buffer.popitem(last=False)
+
         if pixel_size_m is not None:
             self.res_m = pixel_size_m
         self._positions_px = positions_px
@@ -2506,8 +2721,18 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
                 # Use a lambda to capture recon_file
                 action.triggered.connect(lambda checked, r=recon_file, i=item: self._switch_recon_file(i, r))
 
-        menu.exec_(self.treeWidget_fileStructure.viewport().mapToGlobal(pos))
-        self.on_tree_item_clicked(item, 1)
+        chosen = menu.exec_(self.treeWidget_fileStructure.viewport().mapToGlobal(pos))
+
+        # Dismissed without picking anything: load nothing (images can be big)
+        if chosen is None:
+            return
+        # The action may have removed or replaced the row (refresh, remove, delete)
+        if item.treeWidget() is None:
+            return
+        if self.treeWidget_fileStructure.currentItem() is not item:
+            self.treeWidget_fileStructure.setCurrentItem(item)   # loads via currentItemChanged
+        else:
+            self.on_tree_item_clicked(item, 1)
 
 
     def _recon_sort_key(self, p: Path):
@@ -2626,6 +2851,14 @@ class PtychiReconBrowser(QtWidgets.QMainWindow):
 
 
     def eventFilter(self, obj, event):
+        # A right press would select the row under the mouse, and selecting
+        # loads its image. Swallow it; the context menu still opens, and
+        # on_tree_right_click loads the row only once an option is picked.
+        if (obj is self.treeWidget_fileStructure.viewport()
+                and event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick)
+                and event.button() == Qt.RightButton):
+            return True
+
         if obj is self.treeWidget_fileStructure and event.type() == QEvent.KeyPress:
 
             if event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Comma, Qt.Key_Period, Qt.Key_K, Qt.Key_L):
