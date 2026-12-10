@@ -54,8 +54,8 @@ from PyQt5 import QtWidgets
 # Tunables - these are the numbers to change, and the only ones.
 # ----------------------------------------------------------------------
 
-RATE_OPS_PER_SEC = 5.0   # sustained ceiling on filesystem ops
-BURST_CAPACITY = 15.0     # tokens that may accumulate while idle
+RATE_OPS_PER_SEC = 10.0   # sustained ceiling on filesystem ops
+BURST_CAPACITY = 30.0     # tokens that may accumulate while idle
 ENTRIES_PER_CHUNK = 100   # assumed NFS readdir chunk size, in entries
 
 # Rough, UNMEASURED guess used only for the warning popup before a full walk.
