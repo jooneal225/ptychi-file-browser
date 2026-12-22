@@ -123,8 +123,6 @@ def render_scalebar(width_px, height_px, pixel_size_m, settings, scale=1):
     bar_x = cx + (content_w - bar_px if right else 0.0)
     bar_y = box_y + margin
     text_y = bar_y + thick + gap
-    if label and not bottom:
-        pass  # label below bar in every corner (conventional)
     p.setPen(Qt.NoPen)
     p.setBrush(fg)
     p.drawRect(QtCore.QRectF(bar_x, bar_y, bar_px, thick))

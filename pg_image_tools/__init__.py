@@ -95,7 +95,10 @@ Image
     * Left-click two points -> cross markers, a dashed connecting line, and a
       label with the separation in µm and in pixels. A third click clears them.
     * Right-click menu: ``Copy Image`` (PNG of the image, native resolution,
-      current colormap), ``Plot Lineout``, ``Auto-reset Zoom`` (re-fit the view on
+      current colormap, plus the scale bar if shown), ``Scale Bar...`` (dialog:
+      length prefilled with a round ~1/5-width suggestion, white/black, corner,
+      padding in image pixels, optional contrasting frame; also
+      ``set_scalebar(**kwargs)``), ``Plot Lineout``, ``Auto-reset Zoom`` (re-fit the view on
       every new image), ``Open comparison window``, and ``Analyze > Median
       Filter`` / ``Gaussian Filter`` (each prompts for a kernel width). Zooming
       back out is pyqtgraph's own ``View All``.

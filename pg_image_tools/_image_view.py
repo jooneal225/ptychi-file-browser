@@ -5,14 +5,19 @@ a populated right-click menu.
 See ``pg_image_tools/__init__.py`` for usage documentation.
 """
 
+import math
+from dataclasses import replace
+
 import numpy as np
 import pyqtgraph as pg
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
 from scipy.ndimage import median_filter, gaussian_filter
 
 from ._lineout import LineoutPanel
+from ._scalebar import (ScaleBarDialog, ScaleBarSettings, render_scalebar,
+                        suggest_length)
 
 # The unwrap-phase ROI's initial extent, as a fraction of the displayed image
 ROI_INITIAL_FRAC = 0.5
@@ -88,6 +93,10 @@ class ImagePlotWidget(QtWidgets.QWidget):
         self._unwrap_mask = None           # bool mask (displayed coords) from the last Apply
                                             # click; None means "pending" -- ROI shown, not applied
         self._unwrap_overlay = None        # floating Apply/Cancel buttons
+
+        # ---- scale bar ----
+        self._scalebar = ScaleBarSettings()
+        self._scalebar_item = None         # QGraphicsPixmapItem in the ViewBox
 
         # ---- widgets ----
         self.pg_view = pg.ImageView()
@@ -184,6 +193,12 @@ class ImagePlotWidget(QtWidgets.QWidget):
         self.action_copy_image = QtWidgets.QAction("Copy Image")
         self.action_copy_image.triggered.connect(self.copy_image_to_clipboard)
         self._own_add_action(self.action_copy_image)
+
+        self.action_scalebar = QtWidgets.QAction("Scale Bar...")
+        self.action_scalebar.setCheckable(True)
+        self.action_scalebar.setToolTip("Add/edit a scale bar (included in Copy Image)")
+        self.action_scalebar.triggered.connect(self.edit_scalebar)
+        self._own_add_action(self.action_scalebar)
 
         # Zoom-on-image-change behavior is a three-way switch -- exactly one of
         # these is active at a time (see set_image()) -- set off from the rest
@@ -464,6 +479,7 @@ class ImagePlotWidget(QtWidgets.QWidget):
         self.clear_measure_points(update_lineout=False)
         self.clear_scatter_overlay()
         self.pg_view.clear()
+        self._update_scalebar()
         if self._info_label is not None:
             self._info_label.setText('')
         self._update_lineout()
@@ -530,6 +546,8 @@ class ImagePlotWidget(QtWidgets.QWidget):
         if auto_colorscale:
             self._sync_levels(data)
 
+        self._update_scalebar()
+
     def _sync_levels(self, data):
         """
         Put the color levels and the histogram on the new array's real range.
@@ -578,7 +596,8 @@ class ImagePlotWidget(QtWidgets.QWidget):
     def copy_image_to_clipboard(self):
         """
         Put the image on the clipboard as a PNG: native pixel resolution, with
-        the current colormap and levels, oriented as on screen. No overlays.
+        the current colormap and levels, oriented as on screen. The only
+        overlay included is the scale bar, if one is shown.
         """
         image_item = self.pg_view.getImageItem()
         if image_item.image is None:
@@ -590,6 +609,14 @@ class ImagePlotWidget(QtWidgets.QWidget):
         # view only when the y axis is inverted.
         view = self.pg_view.getView()
         image = pixmap.toImage().mirrored(view.xInverted(), not view.yInverted())
+
+        bar = render_scalebar(image.width(), image.height(), self._pixel_size_m,
+                              self._scalebar)
+        if bar is not None:
+            image = image.convertToFormat(QtGui.QImage.Format_ARGB32)
+            painter = QtGui.QPainter(image)
+            painter.drawImage(0, 0, bar)
+            painter.end()
 
         self._put_png_on_clipboard(image)
 
@@ -615,6 +642,79 @@ class ImagePlotWidget(QtWidgets.QWidget):
         mime.setData("image/png", png.data())
         mime.setImageData(image)          # for apps that ask for a non-PNG format
         QtWidgets.QApplication.clipboard().setMimeData(mime)
+
+    # ------------------------------------------------------------------
+    # scale bar
+    # ------------------------------------------------------------------
+
+    def _image_extent_px(self):
+        """(width, height) of the displayed image in image pixels, or None."""
+        item = self.pg_view.getImageItem()
+        if item.image is None:
+            return None
+        return int(item.width()), int(item.height())
+
+    def edit_scalebar(self, *_):
+        """Open the scale-bar dialog (the "Scale Bar..." menu entry)."""
+        extent = self._image_extent_px()
+        if extent is None:
+            self.action_scalebar.setChecked(self._scalebar.enabled)
+            return
+        w, h = extent
+        dialog = ScaleBarDialog(self._scalebar, suggest_length(w, self._pixel_size_m),
+                                w, h, parent=self)
+        if dialog.exec_() == QtWidgets.QDialog.Accepted:
+            self._scalebar = dialog.settings()
+        self._update_scalebar()
+
+    def set_scalebar(self, **kwargs):
+        """Programmatic control, e.g. ``set_scalebar(enabled=True, color='black')``."""
+        self._scalebar = replace(self._scalebar, **kwargs)
+        self._update_scalebar()
+
+    @property
+    def scalebar_settings(self):
+        """The current :class:`ScaleBarSettings`."""
+        return self._scalebar
+
+    def _hide_scalebar_item(self):
+        if self._scalebar_item is not None:
+            self._scalebar_item.setVisible(False)
+
+    def _update_scalebar(self):
+        """Re-render the on-screen scale bar for the current image and settings."""
+        self.action_scalebar.setChecked(self._scalebar.enabled)
+        extent = self._image_extent_px()
+        if not self._scalebar.enabled or extent is None:
+            self._hide_scalebar_item()
+            return
+        w, h = extent
+        if self._scalebar.auto_length:
+            self._scalebar = replace(self._scalebar,
+                                     length_m=suggest_length(w, self._pixel_size_m))
+        # Supersample small images so the label stays legible when zoomed in.
+        scale = int(min(8, max(1, math.ceil(1200 / max(w, h)))))
+        bar = render_scalebar(w, h, self._pixel_size_m, self._scalebar, scale=scale)
+        if bar is None:
+            self._hide_scalebar_item()
+            return
+        # bar is in screen orientation; the ViewBox draws image row 0 at y=0,
+        # so undo the same mirroring copy_image_to_clipboard applies.
+        view = self.pg_view.getView()
+        bar = bar.mirrored(view.xInverted(), not view.yInverted())
+        if self._scalebar_item is None:
+            item = QtWidgets.QGraphicsPixmapItem()
+            item.setTransformationMode(Qt.SmoothTransformation)
+            item.setAcceptedMouseButtons(Qt.NoButton)
+            item.setAcceptHoverEvents(False)
+            item.setZValue(5)
+            view.addItem(item, ignoreBounds=True)
+            self._scalebar_item = item
+        item = self._scalebar_item
+        item.setPixmap(QtGui.QPixmap.fromImage(bar))
+        item.setScale(1.0 / scale)
+        item.setPos(0, 0)
+        item.setVisible(True)
 
     def set_histogram_width(self, width, keep_axis_from=80):
         """
